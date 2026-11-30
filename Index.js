@@ -55,7 +55,7 @@ function buildBankFields(ProvideBankDetails, BankDetails, body = {}) {
     };
 }
 
-// ─── 1. ADD LEDGER ──────────────────────────────────────────────────────────
+// ─── 1. ADD LEDGER ──────────────────
 app.post('/api/ledger', async (req, res) => {
     try {
         const { Name, Parent, Address1, Address2, Address3, Address4, Address5,
@@ -114,7 +114,7 @@ app.post('/api/ledger', async (req, res) => {
     }
 });
 
-// ─── 2. GET ALL LEDGERS ─────────────────────────────────────────────────────
+// ─── 2. GET ALL LEDGERS ─────────────
 app.get('/api/ledger', async (req, res) => {
     try {
         const data = await getCollection()
@@ -127,7 +127,7 @@ app.get('/api/ledger', async (req, res) => {
     }
 });
 
-// ─── 3. GET SINGLE LEDGER ───────────────────────────────────────────────────
+// ─── 3. GET SINGLE LEDGER ───────────
 app.get('/api/ledger/:id', async (req, res) => {
     try {
         let queryId;
@@ -143,7 +143,66 @@ app.get('/api/ledger/:id', async (req, res) => {
     }
 });
 
-// ─── 4. UPDATE LEDGER ───────────────────────────────────────────────────────
+
+
+// ─── 6. UPDATE LEDGER BY NAME (if it already exists) 
+app.post('/api/ledger/:name/update', async (req, res) => {
+    try {
+        const ledgerName = decodeURIComponent(req.params.name);
+        const updatePayload = req.body; // may contain any fields, including `Name`
+        // Find existing ledger (case‑insensitive)
+        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
+
+        // If the caller wants to rename the ledger, ensure the new name is not taken
+        if (updatePayload.Name) {
+            const newName = String(updatePayload.Name).trim();
+            const dup = await getCollection().findOne({ Name: { $regex: `^${newName}$`, $options: 'i' }, _id: { $ne: ledger._id } });
+            if (dup) return res.status(409).json({ success: false, message: `Ledger name "${newName}" already exists.` });
+        }
+
+        // Build the set object, trimming strings
+        const setFields = {};
+        for (const [key, val] of Object.entries(updatePayload)) {
+            if (typeof val === 'string') setFields[key] = val.trim();
+            else setFields[key] = val;
+        }
+        const result = await getCollection().updateOne({ _id: ledger._id }, { $set: setFields });
+        if (result.modifiedCount === 0) {
+            return res.status(500).json({ success: false, message: 'No changes applied.' });
+        }
+        const updatedLedger = await getCollection().findOne({ _id: ledger._id });
+        res.json({ success: true, message: 'Ledger updated successfully', data: updatedLedger });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+ 
+app.post('/api/ledger/:name/company', async (req, res) => {
+    try {
+        const ledgerName = decodeURIComponent(req.params.name);
+        const { companyName, guid, licenseNo } = req.body;
+        if (!ledgerName) return res.status(400).json({ success: false, message: 'Ledger name missing in URL' });
+        if (!companyName && !guid && !licenseNo) {
+            return res.status(400).json({ success: false, message: 'At least one company field must be provided' });
+        }
+        // Find ledger (case‑insensitive)
+        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
+        const updateFields = {};
+        if (companyName) updateFields.companyName = String(companyName).trim();
+        if (guid) updateFields.guid = String(guid).trim();
+        if (licenseNo) updateFields.licenseNo = String(licenseNo).trim();
+        const result = await getCollection().updateOne({ _id: ledger._id }, { $set: updateFields });
+        if (result.modifiedCount === 0) {
+            return res.status(500).json({ success: false, message: 'Failed to update ledger' });
+        }
+        res.json({ success: true, message: 'Company info updated for ledger', data: { ...ledger, ...updateFields } });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.put('/api/ledger/:id', async (req, res) => {
     try {
         let queryId;
@@ -223,7 +282,7 @@ app.put('/api/ledger/:id', async (req, res) => {
     }
 });
 
-// ─── 5. DELETE LEDGER ───────────────────────────────────────────────────────
+// ─── 5. DELETE LEDGER ───────────────
 app.delete('/api/ledger/:id', async (req, res) => {
     try {
         const rawId = req.params.id;
@@ -256,33 +315,69 @@ const handleCompanyPost = async (req, res) => {
         }
         console.log(">>> [HIT] POST /api/company payload:", JSON.stringify(body), "query:", req.query);
 
-        // Support { CmpDetails: [ { CompanyName, Guid, licenseNo } ] }
-        // or { CmpDetails: { ... } } or flat { companyName, guid, licenseNo }
+        // Support { CmpDetails: [ { CompanyName, Guid, licenseNo, ledgerName } ] } // also accepts single object or flat fields
+        // Parse the incoming payload into a uniform `cmp` object (or array of entries)
         let cmp = {};
         if (Array.isArray(body?.CmpDetails) && body.CmpDetails.length > 0) {
-            cmp = body.CmpDetails[0];
-        } else if (body?.CmpDetails && typeof body.CmpDetails === 'object') {
+            // When an array is provided, keep the whole array for per‑ledger processing
             cmp = body.CmpDetails;
+        } else if (body?.CmpDetails && typeof body.CmpDetails === 'object') {
+            // Single object inside CmpDetails
+            cmp = [body.CmpDetails];
         } else if (Array.isArray(body) && body.length > 0) {
-            cmp = body[0];
-        } else if (body && typeof body === 'object') {
             cmp = body;
+        } else if (body && typeof body === 'object') {
+            cmp = [body];
         }
 
+        // If any entry carries a `ledgerName`, treat this as a per‑ledger update request
+        const hasLedgerName = Array.isArray(cmp) && cmp.some(e => e?.ledgerName);
+        if (hasLedgerName) {
+            for (const entry of cmp) {
+                const { ledgerName, CompanyName, Guid, licenseNo } = entry;
+                if (!ledgerName) {
+                    return res.status(400).json({ success: false, message: 'ledgerName missing' });
+                }
+                const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+                if (!ledger) {
+                    return res.status(404).json({ success: false, message: `Ledger '${ledgerName}' not found` });
+                }
+                const update = {};
+                if (CompanyName) update.companyName = String(CompanyName).trim();
+                if (Guid)        update.guid        = String(Guid).trim();
+                if (licenseNo)   update.licenseNo   = String(licenseNo).trim();
+                if (Object.keys(update).length === 0) {
+                    return res.status(400).json({ success: false, message: 'No fields to update' });
+                }
+                const resUpd = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
+                // If the update didn't actually modify any fields (e.g., values were unchanged), treat it as a success
+                if (resUpd.modifiedCount === 0 && resUpd.matchedCount > 0) {
+                    // No change needed, but ledger exists and request was valid
+                    continue; // proceed to next entry or finish loop
+                }
+                if (resUpd.modifiedCount === 0) {
+                    return res.status(500).json({ success: false, message: 'Update failed' });
+                }
+            }
+            // All requested ledgers updated successfully
+            return res.json({ success: true, message: 'Ledger(s) updated successfully' });
+        }
+
+        // ----- No ledgerName supplied → treat as global company info upsert -----
         const companyName = String(
-            cmp?.CompanyName ?? cmp?.companyName ??
+            cmp?.[0]?.CompanyName ?? cmp?.[0]?.companyName ??
             body?.CompanyName ?? body?.companyName ??
             req.query?.CompanyName ?? req.query?.companyName ?? ""
         ).trim();
 
         const guid = String(
-            cmp?.Guid ?? cmp?.guid ?? cmp?.GUID ??
+            cmp?.[0]?.Guid ?? cmp?.[0]?.guid ?? cmp?.[0]?.GUID ??
             body?.Guid ?? body?.guid ?? body?.GUID ??
             req.query?.Guid ?? req.query?.guid ?? req.query?.GUID ?? ""
         ).trim();
 
         const licenseNo = String(
-            cmp?.licenseNo ?? cmp?.LicenseNo ?? cmp?.licenseno ??
+            cmp?.[0]?.licenseNo ?? cmp?.[0]?.LicenseNo ?? cmp?.[0]?.licenseno ??
             body?.licenseNo ?? body?.LicenseNo ??
             req.query?.licenseNo ?? req.query?.LicenseNo ?? ""
         ).trim();
@@ -353,7 +448,33 @@ app.use(['/api/company', '/company'], async (req, res, next) => {
     if (req.method === 'GET') return handleCompanyGet(req, res);
     next();
 });
-app.post('/api/company', handleCompanyPost);
+
+// ─── 8. UPDATE COMPANY INFO FOR A SPECIFIC LEDGER BY BODY ────────────────────────
+app.post('/api/company/single', async (req, res) => {
+    try {
+        const { ledgerName, CompanyName, Guid, licenseNo } = req.body;
+        if (!ledgerName) return res.status(400).json({ success: false, message: 'ledgerName required' });
+        // Find ledger case‑insensitive
+        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
+        const update = {};
+        if (CompanyName) update.companyName = String(CompanyName).trim();
+        if (Guid)       update.guid        = String(Guid).trim();
+        if (licenseNo)  update.licenseNo   = String(licenseNo).trim();
+        if (Object.keys(update).length === 0) {
+            return res.status(400).json({ success: false, message: 'No company fields provided' });
+        }
+        const result = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
+        if (result.modifiedCount === 0) {
+            return res.status(500).json({ success: false, message: 'Update failed' });
+        }
+        const updatedLedger = await getCollection().findOne({ _id: ledger._id });
+        res.json({ success: true, message: 'Company info updated', data: updatedLedger });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.post('/company', handleCompanyPost);
 app.get('/api/company', handleCompanyGet);
 app.get('/company', handleCompanyGet);
