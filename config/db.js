@@ -83,6 +83,25 @@ const connectDB = async () => {
                     { UpiId: { $exists: false } },
                     { $set: { UpiId: "" } }
                 );
+
+                // Auto-sync company details from tally_companies to any ledgers missing them
+                const latestComp = await mongoose.connection.collection("tally_companies")
+                    .findOne({}, { sort: { updatedAt: -1, createdAt: -1 } });
+                if (latestComp) {
+                    const compUpd = await col.updateMany(
+                        { $or: [{ companyName: { $exists: false } }, { companyName: "" }, { companyName: null }] },
+                        {
+                            $set: {
+                                companyName: latestComp.companyName || "",
+                                guid: latestComp.guid || "",
+                                licenseNo: latestComp.licenseNo || ""
+                            }
+                        }
+                    );
+                    if (compUpd.modifiedCount > 0) {
+                        console.log(`Backfilled company details (${latestComp.companyName}) to ${compUpd.modifiedCount} ledger(s)`);
+                    }
+                }
             } catch (e) {
                 console.error("Migration error:", e.message);
             }
