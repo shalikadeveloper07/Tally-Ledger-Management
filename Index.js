@@ -333,6 +333,7 @@ const handleCompanyPost = async (req, res) => {
         // If any entry carries a `ledgerName`, treat this as a per‑ledger update request
         const hasLedgerName = Array.isArray(cmp) && cmp.some(e => e?.ledgerName);
         if (hasLedgerName) {
+            const updated = [];
             for (const entry of cmp) {
                 const { ledgerName, CompanyName, Guid, licenseNo } = entry;
                 if (!ledgerName) {
@@ -340,7 +341,24 @@ const handleCompanyPost = async (req, res) => {
                 }
                 const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
                 if (!ledger) {
-                    return res.status(404).json({ success: false, message: `Ledger '${ledgerName}' not found` });
+                    // Ledger does not exist – create it with the supplied company info
+                    const now = new Date();
+                    const newLedger = {
+                        Name: ledgerName,
+                        Parent: "Sundry Debtors",
+                        ProvideBankDetails: "No",
+                        isActive: true,
+                        createdAt: now,
+                        updatedAt: now,
+                        // Company fields (if provided)
+                        companyName: CompanyName ? String(CompanyName).trim() : "",
+                        guid: Guid ? String(Guid).trim() : "",
+                        licenseNo: licenseNo ? String(licenseNo).trim() : ""
+                    };
+                    const insertRes = await getCollection().insertOne(newLedger);
+                    const createdLedger = await getCollection().findOne({ _id: insertRes.insertedId });
+                    updated.push(createdLedger);
+                    continue; // move to next entry (or finish loop)
                 }
                 const update = {};
                 if (CompanyName) update.companyName = String(CompanyName).trim();
@@ -353,14 +371,21 @@ const handleCompanyPost = async (req, res) => {
                 // If the update didn't actually modify any fields (e.g., values were unchanged), treat it as a success
                 if (resUpd.modifiedCount === 0 && resUpd.matchedCount > 0) {
                     // No change needed, but ledger exists and request was valid
-                    continue; // proceed to next entry or finish loop
+                    const unchangedLedger = await getCollection().findOne({ _id: ledger._id });
+                    updated.push(unchangedLedger);
+                    continue;
                 }
                 if (resUpd.modifiedCount === 0) {
                     return res.status(500).json({ success: false, message: 'Update failed' });
                 }
+                const updatedLedger = await getCollection().findOne({ _id: ledger._id });
+                updated.push(updatedLedger);
             }
             // All requested ledgers updated successfully
-            return res.json({ success: true, message: 'Ledger(s) updated successfully' });
+            if (updated.length === 1) {
+                return res.json({ success: true, message: 'Ledger updated successfully', data: updated[0] });
+            }
+            return res.json({ success: true, message: 'Ledgers updated successfully', data: updated });
         }
 
         // ----- No ledgerName supplied → treat as global company info upsert -----
