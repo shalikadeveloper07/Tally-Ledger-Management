@@ -177,7 +177,7 @@ app.post('/api/ledger/:name/update', async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 });
- 
+
 app.post('/api/ledger/:name/company', async (req, res) => {
     try {
         const ledgerName = decodeURIComponent(req.params.name);
@@ -205,8 +205,20 @@ app.post('/api/ledger/:name/company', async (req, res) => {
 
 app.put('/api/ledger/:id', async (req, res) => {
     try {
-        let queryId;
-        try { queryId = new mongoose.Types.ObjectId(req.params.id); } catch { queryId = req.params.id; }
+        const rawId = req.params.id;
+        let queryId = rawId;
+        let existingDoc = null;
+        if (mongoose.Types.ObjectId.isValid(rawId)) {
+            queryId = new mongoose.Types.ObjectId(rawId);
+            existingDoc = await getCollection().findOne({ _id: queryId });
+        }
+        if (!existingDoc) {
+            queryId = rawId;
+            existingDoc = await getCollection().findOne({ _id: rawId });
+        }
+        if (!existingDoc) {
+            return res.status(404).json({ success: false, message: "Ledger not found" });
+        }
 
         const { Name, Parent, Address1, Address2, Address3, Address4, Address5,
             State, Country, Pincode, ProvideBankDetails, BankDetails,
@@ -215,13 +227,6 @@ app.put('/api/ledger/:id', async (req, res) => {
         if (!Name || !Name.trim())
             return res.status(400).json({ success: false, message: "Ledger Name is required" });
 
-        // Duplicate check excluding self
-        const allDocs2 = await getCollection().find({}, { projection: { _id: 1, Name: 1 } }).toArray();
-        const nameLower2 = Name.trim().toLowerCase();
-        const dupOther = allDocs2.find(d => d.Name && d.Name.trim().toLowerCase() === nameLower2 && String(d._id) !== String(queryId));
-        if (dupOther)
-            return res.status(409).json({ success: false, message: `Ledger "${Name.trim()}" already exists. Duplicate not allowed.` });
-
         const { isBankProvided, bankFields } = buildBankFields(ProvideBankDetails, BankDetails, req.body);
 
         const latestComp = await mongoose.connection.collection("tally_companies")
@@ -229,13 +234,13 @@ app.put('/api/ledger/:id', async (req, res) => {
 
         const companyName = req.body?.companyName !== undefined
             ? String(req.body.companyName).trim()
-            : (latestComp?.companyName || "");
+            : (existingDoc.companyName || latestComp?.companyName || "");
         const guid = req.body?.guid !== undefined
             ? String(req.body.guid).trim()
-            : (latestComp?.guid || "");
+            : (existingDoc.guid || latestComp?.guid || "");
         const licenseNo = req.body?.licenseNo !== undefined
             ? String(req.body.licenseNo).trim()
-            : (latestComp?.licenseNo || "");
+            : (existingDoc.licenseNo || latestComp?.licenseNo || "");
 
         const updateData = {
             Name: Name.trim(),
@@ -362,8 +367,8 @@ const handleCompanyPost = async (req, res) => {
                 }
                 const update = {};
                 if (CompanyName) update.companyName = String(CompanyName).trim();
-                if (Guid)        update.guid        = String(Guid).trim();
-                if (licenseNo)   update.licenseNo   = String(licenseNo).trim();
+                if (Guid) update.guid = String(Guid).trim();
+                if (licenseNo) update.licenseNo = String(licenseNo).trim();
                 if (Object.keys(update).length === 0) {
                     return res.status(400).json({ success: false, message: 'No fields to update' });
                 }
@@ -484,8 +489,8 @@ app.post('/api/company/single', async (req, res) => {
         if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
         const update = {};
         if (CompanyName) update.companyName = String(CompanyName).trim();
-        if (Guid)       update.guid        = String(Guid).trim();
-        if (licenseNo)  update.licenseNo   = String(licenseNo).trim();
+        if (Guid) update.guid = String(Guid).trim();
+        if (licenseNo) update.licenseNo = String(licenseNo).trim();
         if (Object.keys(update).length === 0) {
             return res.status(400).json({ success: false, message: 'No company fields provided' });
         }

@@ -952,17 +952,21 @@
             }
         }
 
-        // Real-time duplicate name check on blur
+        // Real-time duplicate name check on blur (Add mode only)
         function checkDuplicateName(val) {
             const name = (val || '').trim().toLowerCase();
             const editingId = document.getElementById('editingLedgerId').value;
             const errEl = document.getElementById('nameDuplicateError');
             const inp = document.getElementById('fName');
-            if (!name) { errEl.classList.add('hidden'); return; }
+            if (!name || editingId) {
+                errEl.classList.add('hidden');
+                inp.style.borderColor = '';
+                inp.style.boxShadow = '';
+                return false;
+            }
 
             const isDuplicate = allLedgers.some(l =>
-                l.Name && l.Name.trim().toLowerCase() === name &&
-                (!editingId || String(l._id) !== String(editingId))
+                l.Name && l.Name.trim().toLowerCase() === name
             );
             if (isDuplicate) {
                 errEl.classList.remove('hidden');
@@ -1362,6 +1366,11 @@
         function fillLedgerForm(ledger) {
             switchTab('add');
 
+            const errEl = document.getElementById('nameDuplicateError');
+            if (errEl) errEl.classList.add('hidden');
+            const nameInp = document.getElementById('fName');
+            if (nameInp) { nameInp.style.borderColor = ''; nameInp.style.boxShadow = ''; }
+
             document.getElementById('editingLedgerId').value = ledger._id;
             document.getElementById('fName').value = ledger.Name || '';
             document.getElementById('fParent').value = ledger.Parent || 'Sundry Debtors';
@@ -1461,12 +1470,14 @@
             const editingId = document.getElementById('editingLedgerId').value;
             const isEditMode = Boolean(editingId);
 
-            // Frontend duplicate check before API call
-            const isDup = checkDuplicateName(document.getElementById('fName').value);
-            if (isDup) {
-                showToast('Duplicate ledger! This name already exists.', 'error');
-                document.getElementById('fName').focus();
-                return;
+            // Frontend duplicate check before API call (Add mode only)
+            if (!isEditMode) {
+                const isDup = checkDuplicateName(document.getElementById('fName').value);
+                if (isDup) {
+                    showToast('Duplicate ledger! This name already exists.', 'error');
+                    document.getElementById('fName').focus();
+                    return;
+                }
             }
 
             btn.disabled = true;
