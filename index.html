@@ -408,8 +408,28 @@
 
         <!-- ===== 2. LEDGER REPORT SECTION (EDGE-TO-EDGE FULL WIDTH) ===== -->
         <section id="reportSection" class="hidden w-full">
+            <!-- Search Toolbar -->
+            <div class="no-print bg-white border-b border-slate-200 px-4 sm:px-6 py-3">
+                <div class="flex flex-wrap items-center gap-2.5">
+                    <div class="flex-1 min-w-[220px]">
+                        <div class="relative">
+                            <i class="fa-solid fa-magnifying-glass absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                            <input type="text" id="filterGlobal" oninput="applyReportFilters()"
+                                placeholder="Quick Search (Ledger, GST, PAN, Address, Company, State...)"
+                                class="tally-input pl-8">
+                        </div>
+                    </div>
+                    <button type="button" onclick="resetReportFilters()"
+                        class="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded border border-slate-300 transition whitespace-nowrap"
+                        title="Clear search">
+                        <i class="fa-solid fa-filter-circle-xmark mr-1"></i> Clear
+                    </button>
+                </div>
+                <p id="reportSearchSubtitle" class="mt-1.5 text-xs font-medium text-slate-500">Loading ledgers...</p>
+            </div>
+
             <!-- Report Table (Edge-to-Edge Full Width, No Outer Margin/Padding) -->
-            <div class="bg-white border-y border-slate-200 shadow-xs overflow-hidden w-full">
+            <div class="bg-white border-b border-slate-200 shadow-xs overflow-hidden w-full">
                 <div class="overflow-x-auto min-h-[350px] w-full">
                     <table class="w-full text-left border-collapse text-sm">
                         <thead>
@@ -453,11 +473,15 @@
                             class="w-14 h-14 rounded-full bg-slate-100 text-slate-400 mx-auto flex items-center justify-center text-xl mb-3">
                             <i class="fa-solid fa-folder-open"></i>
                         </div>
-                        <h4 class="text-base font-semibold text-slate-800">No Ledgers in Report</h4>
-                        <p class="text-xs text-slate-500 mt-1 mb-4">Click "Add Ledger" to record your first ledger.</p>
-                        <button onclick="switchTab('add')"
+                        <h4 id="reportEmptyTitle" class="text-base font-semibold text-slate-800">No Ledgers in Report</h4>
+                        <p id="reportEmptySub" class="text-xs text-slate-500 mt-1 mb-4">Click "Add Ledger" to record your first ledger.</p>
+                        <button id="reportEmptyAddBtn" onclick="switchTab('add')"
                             class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-xs font-semibold transition">
                             Add Ledger Now
+                        </button>
+                        <button id="reportEmptyClearBtn" onclick="resetReportFilters()"
+                            class="hidden bg-slate-700 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold transition">
+                            Clear Search Filters
                         </button>
                     </div>
                 </div>
@@ -1555,31 +1579,99 @@
                 const result = await res.json();
                 if (result.success) {
                     allLedgers = result.data || [];
-                    filteredReport = allLedgers;
-                    renderReportTable();
+                    applyReportFilters();
                 } else {
                     // success false aane pe bhi loading hide karo
                     document.getElementById('reportLoading').classList.add('hidden');
                     document.getElementById('reportEmpty').classList.remove('hidden');
+                    const subtitle = document.getElementById('reportSearchSubtitle');
+                    if (subtitle) subtitle.textContent = '0 ledgers found';
                     showToast(result.message || 'Failed to load data', 'error');
                 }
             } catch (err) {
                 console.error('fetchLedgers error:', err);
                 document.getElementById('reportLoading').classList.add('hidden');
                 document.getElementById('reportEmpty').classList.remove('hidden');
+                const subtitle = document.getElementById('reportSearchSubtitle');
+                if (subtitle) subtitle.textContent = '0 ledgers found';
                 showToast('Cannot connect to server — is Node.js running?', 'error');
             }
+        }
+
+        function applyReportFilters() {
+            const globalQ = (document.getElementById('filterGlobal')?.value || '').trim().toLowerCase();
+
+            // Condition: do not repeat rows with the same (guid + ledgerName) in the next row
+            const seenGuidAndLedger = new Set();
+            const uniqueLedgers = allLedgers.filter(l => {
+                const gKey = String(l.guid || currentCompanyInfo.guid || '').trim().toLowerCase();
+                const nKey = String(l.Name || '').trim().toLowerCase();
+                if (!nKey) return true;
+                const comboKey = `${gKey}__${nKey}`;
+                if (seenGuidAndLedger.has(comboKey)) return false;
+                seenGuidAndLedger.add(comboKey);
+                return true;
+            });
+
+            if (!globalQ) {
+                filteredReport = uniqueLedgers;
+                renderReportTable();
+                return;
+            }
+
+            filteredReport = uniqueLedgers.filter(l => {
+                const fullAddr = [l.Address1, l.Address2, l.Address3, l.Address4, l.Address5, l.State, l.Pincode, l.Country]
+                    .filter(Boolean).join(' ');
+                const bd = l.BankDetails || {};
+                const hay = [
+                    l.Name, l.companyName, l.guid, l.licenseNo, l.Parent,
+                    fullAddr, l.GstUIn, l.PanItNo,
+                    bd.AccountNo || l.AccountNo, bd.IfscCode || l.IfscCode,
+                    bd.BankName || l.BankName, bd.UpiId || l.UpiId
+                ].filter(Boolean).join(' ').toLowerCase();
+                return hay.includes(globalQ);
+            });
+
+            renderReportTable();
+        }
+
+        function resetReportFilters() {
+            const el = document.getElementById('filterGlobal');
+            if (el) el.value = '';
+            applyReportFilters();
         }
 
         function renderReportTable() {
             const tbody = document.getElementById('reportTableBody');
             const loading = document.getElementById('reportLoading');
             const empty = document.getElementById('reportEmpty');
+            const subtitle = document.getElementById('reportSearchSubtitle');
 
             loading.classList.add('hidden');
 
+            if (subtitle) {
+                const total = allLedgers.length;
+                const found = filteredReport.length;
+                const query = (document.getElementById('filterGlobal')?.value || '').trim();
+                const noun = found === 1 ? 'ledger' : 'ledgers';
+                if (query) {
+                    subtitle.textContent = `${found} of ${total} ${noun} found for "${query}"`;
+                } else {
+                    subtitle.textContent = `${total} ${total === 1 ? 'ledger' : 'ledgers'} found`;
+                }
+            }
+
             if (filteredReport.length === 0) {
                 tbody.innerHTML = '';
+                const hasAnyData = allLedgers.length > 0;
+                const titleEl = document.getElementById('reportEmptyTitle');
+                const subEl = document.getElementById('reportEmptySub');
+                const addBtn = document.getElementById('reportEmptyAddBtn');
+                const clearBtn = document.getElementById('reportEmptyClearBtn');
+                if (titleEl) titleEl.textContent = hasAnyData ? 'No Matching Ledgers Found' : 'No Ledgers in Report';
+                if (subEl) subEl.textContent = hasAnyData ? 'Try changing or clearing your search filters.' : 'Click "Add Ledger" to record your first ledger.';
+                if (addBtn) addBtn.classList.toggle('hidden', hasAnyData);
+                if (clearBtn) clearBtn.classList.toggle('hidden', !hasAnyData);
                 empty.classList.remove('hidden');
                 return;
             }

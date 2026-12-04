@@ -55,6 +55,26 @@ function buildBankFields(ProvideBankDetails, BankDetails, body = {}) {
     };
 }
 
+// Helper: escape regex special characters for safe exact/partial search
+function escapeRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Helper: find an existing ledger by (guid + Name) first, then fallback to Name (case-insensitive)
+async function findLedgerByNameAndGuid(ledgerName, guid = "") {
+    const trimmedName = String(ledgerName || "").trim();
+    const trimmedGuid = String(guid || "").trim();
+    if (!trimmedName) return null;
+
+    const nameRx = { $regex: `^${escapeRegex(trimmedName)}$`, $options: 'i' };
+    if (trimmedGuid) {
+        const guidRx = { $regex: `^${escapeRegex(trimmedGuid)}$`, $options: 'i' };
+        const exactMatch = await getCollection().findOne({ Name: nameRx, guid: guidRx }, { sort: { createdAt: -1 } });
+        if (exactMatch) return exactMatch;
+    }
+    return getCollection().findOne({ Name: nameRx }, { sort: { createdAt: -1 } });
+}
+
 // ─── 1. ADD LEDGER ──────────────────
 app.post('/api/ledger', async (req, res) => {
     try {
@@ -65,16 +85,6 @@ app.post('/api/ledger', async (req, res) => {
         if (!Name || !Name.trim())
             return res.status(400).json({ success: false, message: "Ledger Name is required" });
 
-        // Duplicate check (case-insensitive)
-        const allDocs = await getCollection().find({}, { projection: { Name: 1 } }).toArray();
-        const nameLower = Name.trim().toLowerCase();
-        const dup = allDocs.find(d => d.Name && d.Name.trim().toLowerCase() === nameLower);
-        if (dup)
-            return res.status(409).json({ success: false, message: `Ledger "${Name.trim()}" already exists. Duplicate not allowed.` });
-
-        const { isBankProvided, bankFields } = buildBankFields(ProvideBankDetails, BankDetails, req.body);
-        const now = new Date();
-
         // Attach company details from latest tally_companies or request body
         const latestComp = await mongoose.connection.collection("tally_companies")
             .findOne({}, { sort: { updatedAt: -1, createdAt: -1 } });
@@ -83,8 +93,34 @@ app.post('/api/ledger', async (req, res) => {
         const guid = String(req.body?.guid ?? latestComp?.guid ?? "").trim();
         const licenseNo = String(req.body?.licenseNo ?? latestComp?.licenseNo ?? "").trim();
 
+        // Duplicate check: do not allow repeating (guid + ledgerName) or ledgerName
+        const trimmedName = Name.trim();
+        const nameLower = trimmedName.toLowerCase();
+        const guidLower = guid.toLowerCase();
+        const allDocs = await getCollection().find({}, { projection: { Name: 1, guid: 1 } }).toArray();
+
+        if (guidLower) {
+            const dupGuidAndName = allDocs.find(d =>
+                d.Name && d.Name.trim().toLowerCase() === nameLower &&
+                String(d.guid || "").trim().toLowerCase() === guidLower
+            );
+            if (dupGuidAndName) {
+                return res.status(409).json({
+                    success: false,
+                    message: `Ledger "${trimmedName}" with GUID "${guid}" already exists. Duplicate not allowed.`
+                });
+            }
+        }
+
+        const dup = allDocs.find(d => d.Name && d.Name.trim().toLowerCase() === nameLower);
+        if (dup)
+            return res.status(409).json({ success: false, message: `Ledger "${trimmedName}" already exists. Duplicate not allowed.` });
+
+        const { isBankProvided, bankFields } = buildBankFields(ProvideBankDetails, BankDetails, req.body);
+        const now = new Date();
+
         const newLedger = {
-            Name: Name.trim(),
+            Name: trimmedName,
             companyName,
             guid,
             licenseNo,
@@ -114,13 +150,42 @@ app.post('/api/ledger', async (req, res) => {
     }
 });
 
-// ─── 2. GET ALL LEDGERS ─────────────
+// ─── 2. GET ALL LEDGERS (with optional quick search param) ─────────────
 app.get('/api/ledger', async (req, res) => {
     try {
-        const data = await getCollection()
-            .find({}, { projection: { BankDetails: 0, BankDetailsHistory: 0, CrossUsing: 0 } })
+        const { search } = req.query;
+        let query = {};
+
+        if (search && search.trim()) {
+            const rx = { $regex: escapeRegex(search.trim()), $options: 'i' };
+            query = {
+                $or: [
+                    { Name: rx }, { companyName: rx }, { guid: rx }, { licenseNo: rx },
+                    { Parent: rx }, { GstUIn: rx }, { PanItNo: rx },
+                    { Address1: rx }, { Address2: rx }, { Address3: rx },
+                    { Address4: rx }, { Address5: rx }, { State: rx },
+                    { Pincode: rx }, { Country: rx }
+                ]
+            };
+        }
+
+        const rawData = await getCollection()
+            .find(query, { projection: { BankDetails: 0, BankDetailsHistory: 0, CrossUsing: 0 } })
             .sort({ createdAt: -1 })
             .toArray();
+
+        // Condition: do not repeat rows with the same (guid + ledgerName) in the next row
+        const seenGuidAndLedger = new Set();
+        const data = rawData.filter(doc => {
+            const gKey = String(doc.guid || "").trim().toLowerCase();
+            const nKey = String(doc.Name || "").trim().toLowerCase();
+            if (!nKey) return true;
+            const comboKey = `${gKey}__${nKey}`;
+            if (seenGuidAndLedger.has(comboKey)) return false;
+            seenGuidAndLedger.add(comboKey);
+            return true;
+        });
+
         res.status(200).json({ success: true, count: data.length, data });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -150,14 +215,14 @@ app.post('/api/ledger/:name/update', async (req, res) => {
     try {
         const ledgerName = decodeURIComponent(req.params.name);
         const updatePayload = req.body; // may contain any fields, including `Name`
-        // Find existing ledger (case‑insensitive)
-        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        // Find existing ledger (case‑insensitive, safely escaped)
+        const ledger = await findLedgerByNameAndGuid(ledgerName);
         if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
 
         // If the caller wants to rename the ledger, ensure the new name is not taken
         if (updatePayload.Name) {
             const newName = String(updatePayload.Name).trim();
-            const dup = await getCollection().findOne({ Name: { $regex: `^${newName}$`, $options: 'i' }, _id: { $ne: ledger._id } });
+            const dup = await getCollection().findOne({ Name: { $regex: `^${escapeRegex(newName)}$`, $options: 'i' }, _id: { $ne: ledger._id } });
             if (dup) return res.status(409).json({ success: false, message: `Ledger name "${newName}" already exists.` });
         }
 
@@ -186,8 +251,8 @@ app.post('/api/ledger/:name/company', async (req, res) => {
         if (!companyName && !guid && !licenseNo) {
             return res.status(400).json({ success: false, message: 'At least one company field must be provided' });
         }
-        // Find ledger (case‑insensitive)
-        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        // Find ledger (case‑insensitive, safely escaped)
+        const ledger = await findLedgerByNameAndGuid(ledgerName, guid);
         if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
         const updateFields = {};
         if (companyName) updateFields.companyName = String(companyName).trim();
@@ -241,6 +306,28 @@ app.put('/api/ledger/:id', async (req, res) => {
         const licenseNo = req.body?.licenseNo !== undefined
             ? String(req.body.licenseNo).trim()
             : (existingDoc.licenseNo || latestComp?.licenseNo || "");
+
+        // If Name or guid is being changed, ensure the new (guid + Name) does not repeat another record
+        const prevNameLower = String(existingDoc.Name || "").trim().toLowerCase();
+        const prevGuidLower = String(existingDoc.guid || "").trim().toLowerCase();
+        const nextNameLower = Name.trim().toLowerCase();
+        const nextGuidLower = guid.toLowerCase();
+        if (nextNameLower !== prevNameLower || nextGuidLower !== prevGuidLower) {
+            const dupComboFilter = {
+                _id: { $ne: existingDoc._id },
+                Name: { $regex: `^${escapeRegex(Name.trim())}$`, $options: 'i' },
+                guid: guid
+                    ? { $regex: `^${escapeRegex(guid)}$`, $options: 'i' }
+                    : { $in: ["", null] }
+            };
+            const dupCombo = await getCollection().findOne(dupComboFilter);
+            if (dupCombo) {
+                return res.status(409).json({
+                    success: false,
+                    message: `Ledger "${Name.trim()}" with GUID "${guid}" already exists. Duplicate not allowed.`
+                });
+            }
+        }
 
         const updateData = {
             Name: Name.trim(),
@@ -340,30 +427,37 @@ const handleCompanyPost = async (req, res) => {
         if (hasLedgerName) {
             const updated = [];
             for (const entry of cmp) {
-                const { ledgerName, CompanyName, Guid, licenseNo } = entry;
-                if (!ledgerName) {
+                const rawName = entry?.ledgerName ?? entry?.Name ?? "";
+                const trimmedName = String(rawName).trim();
+                const CompanyName = entry?.CompanyName ?? entry?.companyName;
+                const Guid = entry?.Guid ?? entry?.guid ?? entry?.GUID;
+                const licenseNo = entry?.licenseNo ?? entry?.LicenseNo ?? entry?.licenseno;
+
+                if (!trimmedName) {
                     return res.status(400).json({ success: false, message: 'ledgerName missing' });
                 }
-                const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+
+                // Prevent duplicate (guid + ledgerName) rows: match safely with escaped regex
+                const trimmedGuid = Guid ? String(Guid).trim() : "";
+                const ledger = await findLedgerByNameAndGuid(trimmedName, trimmedGuid);
                 if (!ledger) {
-                    // Ledger does not exist – create it with the supplied company info
+                    // Ledger does not exist – create it once with the supplied company info
                     const now = new Date();
                     const newLedger = {
-                        Name: ledgerName,
+                        Name: trimmedName,
                         Parent: "Sundry Debtors",
                         ProvideBankDetails: "No",
                         isActive: true,
                         createdAt: now,
                         updatedAt: now,
-                        // Company fields (if provided)
                         companyName: CompanyName ? String(CompanyName).trim() : "",
-                        guid: Guid ? String(Guid).trim() : "",
+                        guid: trimmedGuid,
                         licenseNo: licenseNo ? String(licenseNo).trim() : ""
                     };
                     const insertRes = await getCollection().insertOne(newLedger);
                     const createdLedger = await getCollection().findOne({ _id: insertRes.insertedId });
                     updated.push(createdLedger);
-                    continue; // move to next entry (or finish loop)
+                    continue;
                 }
                 const update = {};
                 if (CompanyName) update.companyName = String(CompanyName).trim();
@@ -483,9 +577,9 @@ app.use(['/api/company', '/company'], async (req, res, next) => {
 app.post('/api/company/single', async (req, res) => {
     try {
         const { ledgerName, CompanyName, Guid, licenseNo } = req.body;
-        if (!ledgerName) return res.status(400).json({ success: false, message: 'ledgerName required' });
-        // Find ledger case‑insensitive
-        const ledger = await getCollection().findOne({ Name: { $regex: `^${ledgerName}$`, $options: 'i' } });
+        if (!ledgerName || !String(ledgerName).trim()) return res.status(400).json({ success: false, message: 'ledgerName required' });
+        // Find ledger case‑insensitive (matching guid + name first, safely escaped)
+        const ledger = await findLedgerByNameAndGuid(ledgerName, Guid);
         if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
         const update = {};
         if (CompanyName) update.companyName = String(CompanyName).trim();
@@ -495,7 +589,7 @@ app.post('/api/company/single', async (req, res) => {
             return res.status(400).json({ success: false, message: 'No company fields provided' });
         }
         const result = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
-        if (result.modifiedCount === 0) {
+        if (result.modifiedCount === 0 && result.matchedCount === 0) {
             return res.status(500).json({ success: false, message: 'Update failed' });
         }
         const updatedLedger = await getCollection().findOne({ _id: ledger._id });
