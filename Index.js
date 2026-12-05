@@ -75,6 +75,218 @@ async function findLedgerByNameAndGuid(ledgerName, guid = "") {
     return getCollection().findOne({ Name: nameRx }, { sort: { createdAt: -1 } });
 }
 
+const LEDGER_SCHEMA_DEFAULTS = {
+    Parent: "Sundry Debtors",
+    Address1: "",
+    Address2: "",
+    Address3: "",
+    Address4: "",
+    Address5: "",
+    State: "",
+    Country: "India",
+    Pincode: "",
+    ProvideBankDetails: "No",
+    TransactionType: "",
+    AccountNo: "",
+    IfscCode: "",
+    BankName: "",
+    UpiId: "",
+    PanItNo: "",
+    RegistrationType: "Regular",
+    GstUIn: "",
+    isActive: true
+};
+
+// Helper: ensure every returned ledger object always includes all standard fields (Address1..5, State, GST, PAN, Bank, etc.)
+function withFullLedgerFields(doc) {
+    if (!doc) return doc;
+    const { BankDetails, BankDetailsHistory, CrossUsing, ...rest } = doc;
+    return {
+        ...LEDGER_SCHEMA_DEFAULTS,
+        companyName: "",
+        guid: "",
+        licenseNo: "",
+        ...rest
+    };
+}
+
+// Helper: extract all optional ledger fields (company, address, tax, bank, active) from a payload entry
+function extractOptionalLedgerFields(entry = {}) {
+    const pick = (...keys) => {
+        for (const k of keys) {
+            if (entry[k] !== undefined && entry[k] !== null) return entry[k];
+        }
+        return undefined;
+    };
+
+    const companyName = pick('CompanyName', 'companyName');
+    const guid = pick('Guid', 'guid', 'GUID');
+    const licenseNo = pick('licenseNo', 'LicenseNo', 'licenseno');
+    const parent = pick('Parent', 'parent');
+    const addrArray = Array.isArray(entry.Address) ? entry.Address : (Array.isArray(entry.address) ? entry.address : null);
+    const addr1 = pick('Address1', 'address1') ?? (addrArray ? addrArray[0] : pick('Address', 'address'));
+    const addr2 = pick('Address2', 'address2') ?? (addrArray ? addrArray[1] : undefined);
+    const addr3 = pick('Address3', 'address3') ?? (addrArray ? addrArray[2] : undefined);
+    const addr4 = pick('Address4', 'address4') ?? (addrArray ? addrArray[3] : undefined);
+    const addr5 = pick('Address5', 'address5') ?? (addrArray ? addrArray[4] : undefined);
+    const state = pick('State', 'state');
+    const country = pick('Country', 'country');
+    const pincode = pick('Pincode', 'pincode', 'PinCode');
+    const pan = pick('PanItNo', 'panItNo', 'PanNo', 'panNo', 'PAN', 'pan');
+    const regType = pick('RegistrationType', 'registrationType');
+    const gst = pick('GstUIn', 'gstUIn', 'Gstin', 'GSTIN', 'gstNo', 'GstNo', 'gstin');
+    const isActiveRaw = pick('isActive', 'IsActive');
+
+    const provideBankRaw = pick('ProvideBankDetails', 'provideBankDetails');
+    const bankDetailsRaw = pick('BankDetails', 'bankDetails');
+    const txTypeRaw = pick('TransactionType', 'transactionType');
+    const accNoRaw = pick('AccountNo', 'accountNo');
+    const ifscRaw = pick('IfscCode', 'ifscCode', 'IFSC');
+    const bankNameRaw = pick('BankName', 'bankName');
+    const upiRaw = pick('UpiId', 'upiId', 'UPI');
+
+    const hasAnyBankInput = [provideBankRaw, bankDetailsRaw, txTypeRaw, accNoRaw, ifscRaw, bankNameRaw, upiRaw]
+        .some(v => v !== undefined);
+
+    const bankResult = buildBankFields(provideBankRaw, bankDetailsRaw, {
+        TransactionType: txTypeRaw,
+        AccountNo: accNoRaw,
+        IfscCode: ifscRaw,
+        BankName: bankNameRaw,
+        UpiId: upiRaw
+    });
+
+    return {
+        companyName: companyName !== undefined ? String(companyName).trim() : undefined,
+        guid: guid !== undefined ? String(guid).trim() : undefined,
+        licenseNo: licenseNo !== undefined ? String(licenseNo).trim() : undefined,
+        Parent: parent !== undefined ? String(parent).trim() : undefined,
+        Address1: addr1 !== undefined ? String(addr1).trim() : undefined,
+        Address2: addr2 !== undefined ? String(addr2).trim() : undefined,
+        Address3: addr3 !== undefined ? String(addr3).trim() : undefined,
+        Address4: addr4 !== undefined ? String(addr4).trim() : undefined,
+        Address5: addr5 !== undefined ? String(addr5).trim() : undefined,
+        State: state !== undefined ? String(state).trim() : undefined,
+        Country: country !== undefined ? String(country).trim() : undefined,
+        Pincode: pincode !== undefined ? String(pincode).trim() : undefined,
+        PanItNo: pan !== undefined ? String(pan).trim().toUpperCase() : undefined,
+        RegistrationType: regType !== undefined ? String(regType).trim() : undefined,
+        GstUIn: gst !== undefined ? String(gst).trim().toUpperCase() : undefined,
+        isActive: isActiveRaw !== undefined ? !(isActiveRaw === false || isActiveRaw === 'false') : undefined,
+        hasAnyBankInput,
+        isBankProvided: bankResult.isBankProvided,
+        bankFields: bankResult.bankFields
+    };
+}
+
+// Helper: keep only the latest row for each unique (guid + ledgerName) pair
+function deduplicateByGuidAndName(docs = []) {
+    const seenGuidAndLedger = new Set();
+    return docs.filter(doc => {
+        const gKey = String(doc.guid || "").trim().toLowerCase();
+        const nKey = String(doc.Name || "").trim().toLowerCase();
+        if (!nKey) return true;
+        const comboKey = `${gKey}__${nKey}`;
+        if (seenGuidAndLedger.has(comboKey)) return false;
+        seenGuidAndLedger.add(comboKey);
+        return true;
+    });
+}
+
+// Helper: upsert a single ledger from a POST /api/company or /api/company/single entry
+async function upsertSingleLedgerFromEntry(entry = {}) {
+    const rawName = entry?.ledgerName ?? entry?.Name ?? "";
+    const trimmedName = String(rawName).trim();
+    if (!trimmedName) {
+        return { errorStatus: 400, errorMessage: 'ledgerName missing' };
+    }
+
+    const fields = extractOptionalLedgerFields(entry);
+    const trimmedGuid = fields.guid || "";
+
+    // Keep tally_companies synced when company info is provided alongside ledgerName
+    if (fields.companyName || trimmedGuid) {
+        const compNow = new Date();
+        const companyCol = mongoose.connection.collection("tally_companies");
+        const compFilter = trimmedGuid ? { guid: trimmedGuid } : { companyName: fields.companyName };
+        const compUpdate = { updatedAt: compNow };
+        if (fields.companyName) compUpdate.companyName = fields.companyName;
+        if (trimmedGuid) compUpdate.guid = trimmedGuid;
+        if (fields.licenseNo !== undefined) compUpdate.licenseNo = fields.licenseNo;
+        await companyCol.updateOne(
+            compFilter,
+            { $set: compUpdate, $setOnInsert: { createdAt: compNow } },
+            { upsert: true }
+        );
+    }
+
+    // Prevent duplicate (guid + ledgerName) rows: match safely with escaped regex
+    const ledger = await findLedgerByNameAndGuid(trimmedName, trimmedGuid);
+    if (!ledger) {
+        const now = new Date();
+        const newLedger = {
+            Name: trimmedName,
+            companyName: fields.companyName || "",
+            guid: trimmedGuid,
+            licenseNo: fields.licenseNo || "",
+            Parent: fields.Parent || "Sundry Debtors",
+            Address1: fields.Address1 || "",
+            Address2: fields.Address2 || "",
+            Address3: fields.Address3 || "",
+            Address4: fields.Address4 || "",
+            Address5: fields.Address5 || "",
+            State: fields.State || "",
+            Country: fields.Country || "India",
+            Pincode: fields.Pincode || "",
+            ProvideBankDetails: fields.isBankProvided ? "Yes" : "No",
+            ...fields.bankFields,
+            PanItNo: fields.PanItNo || "",
+            RegistrationType: fields.RegistrationType || "Regular",
+            GstUIn: fields.GstUIn || "",
+            isActive: fields.isActive !== undefined ? fields.isActive : true,
+            createdAt: now,
+            updatedAt: now
+        };
+        const insertRes = await getCollection().insertOne(newLedger);
+        const createdLedger = await getCollection().findOne({ _id: insertRes.insertedId });
+        return { ledger: withFullLedgerFields(createdLedger) };
+    }
+
+    const update = {};
+    const directKeys = [
+        'companyName', 'guid', 'licenseNo', 'Parent',
+        'Address1', 'Address2', 'Address3', 'Address4', 'Address5',
+        'State', 'Country', 'Pincode', 'PanItNo', 'RegistrationType', 'GstUIn', 'isActive'
+    ];
+    for (const key of directKeys) {
+        if (fields[key] !== undefined && fields[key] !== "") {
+            update[key] = fields[key];
+        }
+    }
+    if (fields.hasAnyBankInput) {
+        update.ProvideBankDetails = fields.isBankProvided ? "Yes" : "No";
+        Object.assign(update, fields.bankFields);
+    }
+
+    if (Object.keys(update).length === 0) {
+        return { errorStatus: 400, errorMessage: 'No fields to update' };
+    }
+
+    for (const [k, defVal] of Object.entries(LEDGER_SCHEMA_DEFAULTS)) {
+        if (ledger[k] === undefined && update[k] === undefined) {
+            update[k] = defVal;
+        }
+    }
+    update.updatedAt = new Date();
+
+    const resUpd = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
+    if (resUpd.modifiedCount === 0 && resUpd.matchedCount === 0) {
+        return { errorStatus: 500, errorMessage: 'Update failed' };
+    }
+    const updatedLedger = await getCollection().findOne({ _id: ledger._id });
+    return { ledger: withFullLedgerFields(updatedLedger) };
+}
+
 // ─── 1. ADD LEDGER ──────────────────
 app.post('/api/ledger', async (req, res) => {
     try {
@@ -175,16 +387,7 @@ app.get('/api/ledger', async (req, res) => {
             .toArray();
 
         // Condition: do not repeat rows with the same (guid + ledgerName) in the next row
-        const seenGuidAndLedger = new Set();
-        const data = rawData.filter(doc => {
-            const gKey = String(doc.guid || "").trim().toLowerCase();
-            const nKey = String(doc.Name || "").trim().toLowerCase();
-            if (!nKey) return true;
-            const comboKey = `${gKey}__${nKey}`;
-            if (seenGuidAndLedger.has(comboKey)) return false;
-            seenGuidAndLedger.add(comboKey);
-            return true;
-        });
+        const data = deduplicateByGuidAndName(rawData).map(withFullLedgerFields);
 
         res.status(200).json({ success: true, count: data.length, data });
     } catch (error) {
@@ -422,63 +625,16 @@ const handleCompanyPost = async (req, res) => {
             cmp = [body];
         }
 
-        // If any entry carries a `ledgerName`, treat this as a per‑ledger update request
-        const hasLedgerName = Array.isArray(cmp) && cmp.some(e => e?.ledgerName);
+        // If any entry carries a `ledgerName`, treat this as a per‑ledger update/upsert request
+        const hasLedgerName = Array.isArray(cmp) && cmp.some(e => e?.ledgerName || e?.Name);
         if (hasLedgerName) {
             const updated = [];
             for (const entry of cmp) {
-                const rawName = entry?.ledgerName ?? entry?.Name ?? "";
-                const trimmedName = String(rawName).trim();
-                const CompanyName = entry?.CompanyName ?? entry?.companyName;
-                const Guid = entry?.Guid ?? entry?.guid ?? entry?.GUID;
-                const licenseNo = entry?.licenseNo ?? entry?.LicenseNo ?? entry?.licenseno;
-
-                if (!trimmedName) {
-                    return res.status(400).json({ success: false, message: 'ledgerName missing' });
+                const resItem = await upsertSingleLedgerFromEntry(entry);
+                if (resItem.errorStatus) {
+                    return res.status(resItem.errorStatus).json({ success: false, message: resItem.errorMessage });
                 }
-
-                // Prevent duplicate (guid + ledgerName) rows: match safely with escaped regex
-                const trimmedGuid = Guid ? String(Guid).trim() : "";
-                const ledger = await findLedgerByNameAndGuid(trimmedName, trimmedGuid);
-                if (!ledger) {
-                    // Ledger does not exist – create it once with the supplied company info
-                    const now = new Date();
-                    const newLedger = {
-                        Name: trimmedName,
-                        Parent: "Sundry Debtors",
-                        ProvideBankDetails: "No",
-                        isActive: true,
-                        createdAt: now,
-                        updatedAt: now,
-                        companyName: CompanyName ? String(CompanyName).trim() : "",
-                        guid: trimmedGuid,
-                        licenseNo: licenseNo ? String(licenseNo).trim() : ""
-                    };
-                    const insertRes = await getCollection().insertOne(newLedger);
-                    const createdLedger = await getCollection().findOne({ _id: insertRes.insertedId });
-                    updated.push(createdLedger);
-                    continue;
-                }
-                const update = {};
-                if (CompanyName) update.companyName = String(CompanyName).trim();
-                if (Guid) update.guid = String(Guid).trim();
-                if (licenseNo) update.licenseNo = String(licenseNo).trim();
-                if (Object.keys(update).length === 0) {
-                    return res.status(400).json({ success: false, message: 'No fields to update' });
-                }
-                const resUpd = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
-                // If the update didn't actually modify any fields (e.g., values were unchanged), treat it as a success
-                if (resUpd.modifiedCount === 0 && resUpd.matchedCount > 0) {
-                    // No change needed, but ledger exists and request was valid
-                    const unchangedLedger = await getCollection().findOne({ _id: ledger._id });
-                    updated.push(unchangedLedger);
-                    continue;
-                }
-                if (resUpd.modifiedCount === 0) {
-                    return res.status(500).json({ success: false, message: 'Update failed' });
-                }
-                const updatedLedger = await getCollection().findOne({ _id: ledger._id });
-                updated.push(updatedLedger);
+                updated.push(resItem.ledger);
             }
             // All requested ledgers updated successfully
             if (updated.length === 1) {
@@ -536,12 +692,20 @@ const handleCompanyPost = async (req, res) => {
         });
         console.log(`Company "${companyName}" saved. Updated ${upd.modifiedCount || 0} ledger(s) in ledgerDB.`);
 
+        const rawLedgers = await getCollection()
+            .find({}, { projection: { BankDetails: 0, BankDetailsHistory: 0, CrossUsing: 0 } })
+            .sort({ createdAt: -1 })
+            .toArray();
+        const ledgers = deduplicateByGuidAndName(rawLedgers).map(withFullLedgerFields);
+
         res.status(201).json({
             success: true,
             message: "Company details saved to MongoDB successfully",
             companyName,
             guid,
-            licenseNo
+            licenseNo,
+            count: ledgers.length,
+            data: ledgers
         });
     } catch (error) {
         console.error("POST /api/company error:", error.message);
@@ -556,10 +720,56 @@ const handleCompanyGet = async (req, res) => {
             return handleCompanyPost(req, res);
         }
         console.log(">>> [HIT] GET /api/company");
-        const data = await mongoose.connection.collection("tally_companies")
+        const companies = await mongoose.connection.collection("tally_companies")
             .find({})
             .sort({ updatedAt: -1, createdAt: -1 })
             .toArray();
+
+        const rawLedgers = await getCollection()
+            .find({}, { projection: { BankDetails: 0, BankDetailsHistory: 0, CrossUsing: 0 } })
+            .sort({ createdAt: -1 })
+            .toArray();
+        const ledgers = deduplicateByGuidAndName(rawLedgers).map(withFullLedgerFields);
+
+        const companyMap = new Map();
+        for (const c of companies) {
+            const gKey = String(c.guid || "").trim().toLowerCase();
+            const cKey = String(c.companyName || "").trim().toLowerCase();
+            const mapKey = gKey ? `guid:${gKey}` : `name:${cKey}`;
+            if (!companyMap.has(mapKey)) {
+                companyMap.set(mapKey, { ...c, ledgerCount: 0, ledgers: [] });
+            }
+        }
+
+        for (const l of ledgers) {
+            const gKey = String(l.guid || "").trim().toLowerCase();
+            const cKey = String(l.companyName || "").trim().toLowerCase();
+            const mapKey = gKey ? `guid:${gKey}` : (cKey ? `name:${cKey}` : null);
+            if (!mapKey) continue;
+
+            if (!companyMap.has(mapKey)) {
+                companyMap.set(mapKey, {
+                    _id: l._id,
+                    guid: l.guid || "",
+                    companyName: l.companyName || "",
+                    licenseNo: l.licenseNo || "",
+                    createdAt: l.createdAt,
+                    updatedAt: l.updatedAt || l.createdAt,
+                    ledgerCount: 0,
+                    ledgers: []
+                });
+            }
+            const bucket = companyMap.get(mapKey);
+            bucket.ledgers.push(l);
+            bucket.ledgerCount = bucket.ledgers.length;
+            const lTime = new Date(l.updatedAt || l.createdAt || 0).getTime();
+            const bTime = new Date(bucket.updatedAt || bucket.createdAt || 0).getTime();
+            if (lTime > bTime) bucket.updatedAt = l.updatedAt || l.createdAt;
+        }
+
+        const data = Array.from(companyMap.values()).sort(
+            (a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0)
+        );
         res.status(200).json({ success: true, count: data.length, data });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -576,24 +786,14 @@ app.use(['/api/company', '/company'], async (req, res, next) => {
 // ─── 8. UPDATE COMPANY INFO FOR A SPECIFIC LEDGER BY BODY ────────────────────────
 app.post('/api/company/single', async (req, res) => {
     try {
-        const { ledgerName, CompanyName, Guid, licenseNo } = req.body;
-        if (!ledgerName || !String(ledgerName).trim()) return res.status(400).json({ success: false, message: 'ledgerName required' });
-        // Find ledger case‑insensitive (matching guid + name first, safely escaped)
-        const ledger = await findLedgerByNameAndGuid(ledgerName, Guid);
-        if (!ledger) return res.status(404).json({ success: false, message: 'Ledger not found' });
-        const update = {};
-        if (CompanyName) update.companyName = String(CompanyName).trim();
-        if (Guid) update.guid = String(Guid).trim();
-        if (licenseNo) update.licenseNo = String(licenseNo).trim();
-        if (Object.keys(update).length === 0) {
-            return res.status(400).json({ success: false, message: 'No company fields provided' });
+        if (!req.body?.ledgerName || !String(req.body.ledgerName).trim()) {
+            return res.status(400).json({ success: false, message: 'ledgerName required' });
         }
-        const result = await getCollection().updateOne({ _id: ledger._id }, { $set: update });
-        if (result.modifiedCount === 0 && result.matchedCount === 0) {
-            return res.status(500).json({ success: false, message: 'Update failed' });
+        const resItem = await upsertSingleLedgerFromEntry(req.body);
+        if (resItem.errorStatus) {
+            return res.status(resItem.errorStatus).json({ success: false, message: resItem.errorMessage });
         }
-        const updatedLedger = await getCollection().findOne({ _id: ledger._id });
-        res.json({ success: true, message: 'Company info updated', data: updatedLedger });
+        res.json({ success: true, message: 'Company info updated', data: resItem.ledger });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }
