@@ -110,40 +110,49 @@ function withFullLedgerFields(doc) {
     };
 }
 
-// Helper: extract all optional ledger fields (company, address, tax, bank, active) from a payload entry
+// Helper: extract all optional ledger fields (company, address, tax, bank, active) case-insensitively
 function extractOptionalLedgerFields(entry = {}) {
+    // Build a normalized lookup map (lowercase, without spaces/underscores) so any casing or Tally alias works
+    const normMap = {};
+    for (const [k, v] of Object.entries(entry)) {
+        if (v !== undefined && v !== null) {
+            normMap[k.toLowerCase().replace(/[\s_]/g, '')] = v;
+        }
+    }
     const pick = (...keys) => {
         for (const k of keys) {
-            if (entry[k] !== undefined && entry[k] !== null) return entry[k];
+            const nk = k.toLowerCase().replace(/[\s_]/g, '');
+            if (normMap[nk] !== undefined) return normMap[nk];
         }
         return undefined;
     };
 
     const companyName = pick('CompanyName', 'companyName');
-    const guid = pick('Guid', 'guid', 'GUID');
-    const licenseNo = pick('licenseNo', 'LicenseNo', 'licenseno');
-    const parent = pick('Parent', 'parent');
-    const addrArray = Array.isArray(entry.Address) ? entry.Address : (Array.isArray(entry.address) ? entry.address : null);
-    const addr1 = pick('Address1', 'address1') ?? (addrArray ? addrArray[0] : pick('Address', 'address'));
-    const addr2 = pick('Address2', 'address2') ?? (addrArray ? addrArray[1] : undefined);
-    const addr3 = pick('Address3', 'address3') ?? (addrArray ? addrArray[2] : undefined);
-    const addr4 = pick('Address4', 'address4') ?? (addrArray ? addrArray[3] : undefined);
-    const addr5 = pick('Address5', 'address5') ?? (addrArray ? addrArray[4] : undefined);
-    const state = pick('State', 'state');
-    const country = pick('Country', 'country');
-    const pincode = pick('Pincode', 'pincode', 'PinCode');
-    const pan = pick('PanItNo', 'panItNo', 'PanNo', 'panNo', 'PAN', 'pan');
-    const regType = pick('RegistrationType', 'registrationType');
-    const gst = pick('GstUIn', 'gstUIn', 'Gstin', 'GSTIN', 'gstNo', 'GstNo', 'gstin');
-    const isActiveRaw = pick('isActive', 'IsActive');
+    const guid = pick('Guid', 'guid');
+    const licenseNo = pick('licenseNo', 'LicenseNo');
+    const parent = pick('Parent', 'parentGroup', 'group');
+    const rawAddr = pick('Address', 'addressList');
+    const addrArray = Array.isArray(rawAddr) ? rawAddr : null;
+    const addr1 = pick('Address1', 'addressLine1') ?? (addrArray ? addrArray[0] : (!Array.isArray(rawAddr) ? rawAddr : undefined));
+    const addr2 = pick('Address2', 'addressLine2') ?? (addrArray ? addrArray[1] : undefined);
+    const addr3 = pick('Address3', 'addressLine3') ?? (addrArray ? addrArray[2] : undefined);
+    const addr4 = pick('Address4', 'addressLine4') ?? (addrArray ? addrArray[3] : undefined);
+    const addr5 = pick('Address5', 'addressLine5') ?? (addrArray ? addrArray[4] : undefined);
+    const state = pick('State', 'stateName');
+    const country = pick('Country', 'countryName');
+    const pincode = pick('Pincode', 'pinCode', 'postalCode');
+    const pan = pick('PanItNo', 'panNo', 'pan', 'incomeTaxNumber');
+    const regType = pick('RegistrationType', 'gstRegistrationType');
+    const gst = pick('GstUIn', 'gstin', 'gstNo', 'partyGstin');
+    const isActiveRaw = pick('isActive', 'active');
 
-    const provideBankRaw = pick('ProvideBankDetails', 'provideBankDetails');
-    const bankDetailsRaw = pick('BankDetails', 'bankDetails');
-    const txTypeRaw = pick('TransactionType', 'transactionType');
-    const accNoRaw = pick('AccountNo', 'accountNo');
-    const ifscRaw = pick('IfscCode', 'ifscCode', 'IFSC');
-    const bankNameRaw = pick('BankName', 'bankName');
-    const upiRaw = pick('UpiId', 'upiId', 'UPI');
+    const provideBankRaw = pick('ProvideBankDetails');
+    const bankDetailsRaw = pick('BankDetails');
+    const txTypeRaw = pick('TransactionType');
+    const accNoRaw = pick('AccountNo', 'accountNumber', 'acNo');
+    const ifscRaw = pick('IfscCode', 'ifsc', 'ifsCode');
+    const bankNameRaw = pick('BankName');
+    const upiRaw = pick('UpiId', 'upi');
 
     const hasAnyBankInput = [provideBankRaw, bankDetailsRaw, txTypeRaw, accNoRaw, ifscRaw, bankNameRaw, upiRaw]
         .some(v => v !== undefined);
@@ -195,7 +204,7 @@ function deduplicateByGuidAndName(docs = []) {
 
 // Helper: upsert a single ledger from a POST /api/company or /api/company/single entry
 async function upsertSingleLedgerFromEntry(entry = {}) {
-    const rawName = entry?.ledgerName ?? entry?.Name ?? "";
+    const rawName = entry?.ledgerName ?? entry?.LedgerName ?? entry?.LEDGERNAME ?? entry?.Name ?? entry?.name ?? entry?.NAME ?? "";
     const trimmedName = String(rawName).trim();
     if (!trimmedName) {
         return { errorStatus: 400, errorMessage: 'ledgerName missing' };
@@ -625,12 +634,17 @@ const handleCompanyPost = async (req, res) => {
             cmp = [body];
         }
 
-        // If any entry carries a `ledgerName`, treat this as a per‑ledger update/upsert request
-        const hasLedgerName = Array.isArray(cmp) && cmp.some(e => e?.ledgerName || e?.Name);
+        // If any entry carries a `ledgerName` (or `Name`), treat this as a per‑ledger update/upsert request
+        const topBodyFields = (body && typeof body === 'object' && !Array.isArray(body)) ? { ...body } : {};
+        delete topBodyFields.CmpDetails;
+        const hasLedgerName = Array.isArray(cmp) && cmp.some(e =>
+            e?.ledgerName || e?.LedgerName || e?.LEDGERNAME || e?.Name || e?.name || e?.NAME
+        );
         if (hasLedgerName) {
             const updated = [];
             for (const entry of cmp) {
-                const resItem = await upsertSingleLedgerFromEntry(entry);
+                const mergedEntry = { ...topBodyFields, ...entry };
+                const resItem = await upsertSingleLedgerFromEntry(mergedEntry);
                 if (resItem.errorStatus) {
                     return res.status(resItem.errorStatus).json({ success: false, message: resItem.errorMessage });
                 }
@@ -644,23 +658,11 @@ const handleCompanyPost = async (req, res) => {
         }
 
         // ----- No ledgerName supplied → treat as global company info upsert -----
-        const companyName = String(
-            cmp?.[0]?.CompanyName ?? cmp?.[0]?.companyName ??
-            body?.CompanyName ?? body?.companyName ??
-            req.query?.CompanyName ?? req.query?.companyName ?? ""
-        ).trim();
-
-        const guid = String(
-            cmp?.[0]?.Guid ?? cmp?.[0]?.guid ?? cmp?.[0]?.GUID ??
-            body?.Guid ?? body?.guid ?? body?.GUID ??
-            req.query?.Guid ?? req.query?.guid ?? req.query?.GUID ?? ""
-        ).trim();
-
-        const licenseNo = String(
-            cmp?.[0]?.licenseNo ?? cmp?.[0]?.LicenseNo ?? cmp?.[0]?.licenseno ??
-            body?.licenseNo ?? body?.LicenseNo ??
-            req.query?.licenseNo ?? req.query?.LicenseNo ?? ""
-        ).trim();
+        const mergedGlobal = { ...topBodyFields, ...(cmp?.[0] && typeof cmp[0] === 'object' ? cmp[0] : {}), ...req.query };
+        const globalFields = extractOptionalLedgerFields(mergedGlobal);
+        const companyName = globalFields.companyName || "";
+        const guid = globalFields.guid || "";
+        const licenseNo = globalFields.licenseNo || "";
 
         if (!companyName && !guid) {
             return res.status(400).json({ success: false, message: "CompanyName or Guid is required" });
@@ -682,14 +684,28 @@ const handleCompanyPost = async (req, res) => {
             { upsert: true }
         );
 
-        // Also update all existing ledgers in ledgerDB so company details show on all report rows
-        const upd = await getCollection().updateMany({}, {
-            $set: {
-                companyName,
-                guid,
-                licenseNo
+        // Also update all existing ledgers in ledgerDB with company info and any other supplied fields
+        const globalLedgerUpdate = {
+            companyName,
+            guid,
+            licenseNo,
+            updatedAt: now
+        };
+        const optionalKeys = [
+            'Parent', 'Address1', 'Address2', 'Address3', 'Address4', 'Address5',
+            'State', 'Country', 'Pincode', 'PanItNo', 'RegistrationType', 'GstUIn', 'isActive'
+        ];
+        for (const k of optionalKeys) {
+            if (globalFields[k] !== undefined && globalFields[k] !== "") {
+                globalLedgerUpdate[k] = globalFields[k];
             }
-        });
+        }
+        if (globalFields.hasAnyBankInput) {
+            globalLedgerUpdate.ProvideBankDetails = globalFields.isBankProvided ? "Yes" : "No";
+            Object.assign(globalLedgerUpdate, globalFields.bankFields);
+        }
+
+        const upd = await getCollection().updateMany({}, { $set: globalLedgerUpdate });
         console.log(`Company "${companyName}" saved. Updated ${upd.modifiedCount || 0} ledger(s) in ledgerDB.`);
 
         const rawLedgers = await getCollection()
