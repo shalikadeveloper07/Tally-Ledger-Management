@@ -262,14 +262,20 @@ async function upsertSingleLedgerFromEntry(entry = {}) {
     }
 
     const update = {};
-    const directKeys = [
+    const nonAddressKeys = [
         'companyName', 'guid', 'licenseNo', 'Parent',
-        'Address1', 'Address2', 'Address3', 'Address4', 'Address5',
         'State', 'Country', 'Pincode', 'PanItNo', 'RegistrationType', 'GstUIn', 'isActive'
     ];
-    for (const key of directKeys) {
-        if (fields[key] !== undefined && fields[key] !== "") {
+    for (const key of nonAddressKeys) {
+        if (fields[key] !== undefined) {
             update[key] = fields[key];
+        }
+    }
+    const addressKeys = ['Address1', 'Address2', 'Address3', 'Address4', 'Address5'];
+    const hasAnyAddressInput = addressKeys.some(k => fields[k] !== undefined);
+    if (hasAnyAddressInput) {
+        for (const k of addressKeys) {
+            update[k] = fields[k] !== undefined ? fields[k] : "";
         }
     }
     if (fields.hasAnyBankInput) {
@@ -684,28 +690,15 @@ const handleCompanyPost = async (req, res) => {
             { upsert: true }
         );
 
-        // Also update all existing ledgers in ledgerDB with company info and any other supplied fields
-        const globalLedgerUpdate = {
-            companyName,
-            guid,
-            licenseNo,
-            updatedAt: now
-        };
-        const optionalKeys = [
-            'Parent', 'Address1', 'Address2', 'Address3', 'Address4', 'Address5',
-            'State', 'Country', 'Pincode', 'PanItNo', 'RegistrationType', 'GstUIn', 'isActive'
-        ];
-        for (const k of optionalKeys) {
-            if (globalFields[k] !== undefined && globalFields[k] !== "") {
-                globalLedgerUpdate[k] = globalFields[k];
+        // Also update all existing ledgers in ledgerDB with company info only (keep each ledger's own address/parent)
+        const upd = await getCollection().updateMany({}, {
+            $set: {
+                companyName,
+                guid,
+                licenseNo,
+                updatedAt: now
             }
-        }
-        if (globalFields.hasAnyBankInput) {
-            globalLedgerUpdate.ProvideBankDetails = globalFields.isBankProvided ? "Yes" : "No";
-            Object.assign(globalLedgerUpdate, globalFields.bankFields);
-        }
-
-        const upd = await getCollection().updateMany({}, { $set: globalLedgerUpdate });
+        });
         console.log(`Company "${companyName}" saved. Updated ${upd.modifiedCount || 0} ledger(s) in ledgerDB.`);
 
         const rawLedgers = await getCollection()
@@ -826,8 +819,8 @@ app.use((req, res) => {
         if (req.method === 'POST' || req.query?.companyName || req.query?.guid) return handleCompanyPost(req, res);
         return handleCompanyGet(req, res);
     }
-    if (req.path.startsWith('/api'))
-        return res.status(404).json({ success: false, message: "API endpoint not found" });
+    if (req.path.startsWith('/api') || req.method !== 'GET')
+        return res.status(404).json({ success: false, message: "API endpoint not found. Use POST /api/company or POST /api/ledger" });
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
