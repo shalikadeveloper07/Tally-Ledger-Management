@@ -60,7 +60,7 @@ function escapeRegex(str) {
     return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Helper: find an existing ledger by (guid + Name) first, then fallback to Name (case-insensitive)
+// Helper: find an existing ledger by (guid + Name); never overwrite a record belonging to a different guid
 async function findLedgerByNameAndGuid(ledgerName, guid = "") {
     const trimmedName = String(ledgerName || "").trim();
     const trimmedGuid = String(guid || "").trim();
@@ -71,6 +71,12 @@ async function findLedgerByNameAndGuid(ledgerName, guid = "") {
         const guidRx = { $regex: `^${escapeRegex(trimmedGuid)}$`, $options: 'i' };
         const exactMatch = await getCollection().findOne({ Name: nameRx, guid: guidRx }, { sort: { createdAt: -1 } });
         if (exactMatch) return exactMatch;
+
+        // Only reuse an unassigned record (empty guid); different guid must create its own row
+        return getCollection().findOne(
+            { Name: nameRx, $or: [{ guid: "" }, { guid: null }, { guid: { $exists: false } }] },
+            { sort: { createdAt: -1 } }
+        );
     }
     return getCollection().findOne({ Name: nameRx }, { sort: { createdAt: -1 } });
 }
@@ -188,11 +194,11 @@ function extractOptionalLedgerFields(entry = {}) {
     };
 }
 
-// Helper: keep only the latest row for each unique (guid + ledgerName) pair
+// Helper: keep only the latest row for each unique (guid/company + ledgerName) pair
 function deduplicateByGuidAndName(docs = []) {
     const seenGuidAndLedger = new Set();
     return docs.filter(doc => {
-        const gKey = String(doc.guid || "").trim().toLowerCase();
+        const gKey = String(doc.guid || doc.companyName || "").trim().toLowerCase();
         const nKey = String(doc.Name || "").trim().toLowerCase();
         if (!nKey) return true;
         const comboKey = `${gKey}__${nKey}`;
@@ -320,7 +326,7 @@ app.post('/api/ledger', async (req, res) => {
         const guid = String(req.body?.guid ?? latestComp?.guid ?? "").trim();
         const licenseNo = String(req.body?.licenseNo ?? latestComp?.licenseNo ?? "").trim();
 
-        // Duplicate check: do not allow repeating (guid + ledgerName) or ledgerName
+        // Duplicate check: allow same ledgerName across different company GUIDs, block same (guid + ledgerName)
         const trimmedName = Name.trim();
         const nameLower = trimmedName.toLowerCase();
         const guidLower = guid.toLowerCase();
@@ -337,11 +343,11 @@ app.post('/api/ledger', async (req, res) => {
                     message: `Ledger "${trimmedName}" with GUID "${guid}" already exists. Duplicate not allowed.`
                 });
             }
+        } else {
+            const dup = allDocs.find(d => d.Name && d.Name.trim().toLowerCase() === nameLower);
+            if (dup)
+                return res.status(409).json({ success: false, message: `Ledger "${trimmedName}" already exists. Duplicate not allowed.` });
         }
-
-        const dup = allDocs.find(d => d.Name && d.Name.trim().toLowerCase() === nameLower);
-        if (dup)
-            return res.status(409).json({ success: false, message: `Ledger "${trimmedName}" already exists. Duplicate not allowed.` });
 
         const { isBankProvided, bankFields } = buildBankFields(ProvideBankDetails, BankDetails, req.body);
         const now = new Date();

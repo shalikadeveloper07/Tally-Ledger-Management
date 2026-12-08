@@ -989,9 +989,14 @@
                 return false;
             }
 
-            const isDuplicate = allLedgers.some(l =>
-                l.Name && l.Name.trim().toLowerCase() === name
-            );
+            const activeGuid = String(currentCompanyInfo?.guid || '').trim().toLowerCase();
+            const isDuplicate = allLedgers.some(l => {
+                if (!l.Name || l.Name.trim().toLowerCase() !== name) return false;
+                if (activeGuid) {
+                    return String(l.guid || '').trim().toLowerCase() === activeGuid;
+                }
+                return true;
+            });
             if (isDuplicate) {
                 errEl.classList.remove('hidden');
                 inp.style.borderColor = '#ef4444';
@@ -1601,10 +1606,10 @@
         function applyReportFilters() {
             const globalQ = (document.getElementById('filterGlobal')?.value || '').trim().toLowerCase();
 
-            // Condition: do not repeat rows with the same (guid + ledgerName) in the next row
+            // Condition: do not repeat rows with the same (guid/company + ledgerName) in the next row
             const seenGuidAndLedger = new Set();
             const uniqueLedgers = allLedgers.filter(l => {
-                const gKey = String(l.guid || currentCompanyInfo.guid || '').trim().toLowerCase();
+                const gKey = String(l.guid || l.companyName || currentCompanyInfo.guid || '').trim().toLowerCase();
                 const nKey = String(l.Name || '').trim().toLowerCase();
                 if (!nKey) return true;
                 const comboKey = `${gKey}__${nKey}`;
